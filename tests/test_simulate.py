@@ -165,6 +165,230 @@ def test_infeasible_deadline():
     assert any("时限" in b for b in data["blockers"])
 
 
+def test_greedy_small_pool_misjudgment_is_fixed():
+    """回归：贪心先开快而小的节点会耗尽预算误报无解；枚举整组方案应改选大节点池。"""
+    resp = client.post(
+        "/simulate",
+        json=base_payload(
+            pending_replicas=3,
+            zones=[{"name": "zone-a", "bound_replicas": 0}],
+            node_pools=[
+                {"name": "pool-small", "zone": "zone-a", "node_available_cpu": 2.0,
+                 "boot_seconds": 30, "cost_per_node": 8.0},
+                {"name": "pool-large", "zone": "zone-a", "node_available_cpu": 3.0,
+                 "boot_seconds": 60, "cost_per_node": 15.0},
+            ],
+            budget=15.0,
+            deadline_seconds=120,
+        ),
+    )
+    data = resp.json()
+    assert data["feasible"] is True
+    assert data["new_nodes_per_zone"] == {"zone-a": 1}
+    assert [a["pool"] for a in data["scale_actions"]] == ["pool-large"]
+    assert data["total_cost"] == 15.0
+    assert data["estimated_all_bound_at_seconds"] == 60
+    assert len(data["bindings"]) == 3
+    # 时间线只记录所选方案：不得出现未选择池的扩容/开机记录
+    timeline = " ".join(e["message"] for e in data["events"])
+    assert "pool-small" not in timeline
+    assert timeline.count("pool-large") >= 1
+
+
+def test_deadline_constraint_prefers_faster_pool_even_if_pricier():
+    """时限约束下选优：便宜但开机慢的池会超时，应选贵一点但时限内可绑齐的池。"""
+    resp = client.post(
+        "/simulate",
+        json=base_payload(
+            pending_replicas=2,
+            zones=[{"name": "zone-a", "bound_replicas": 0}],
+            node_pools=[
+                {"name": "pool-slow", "zone": "zone-a", "node_available_cpu": 2.0,
+                 "boot_seconds": 200, "cost_per_node": 5.0},
+                {"name": "pool-fast", "zone": "zone-a", "node_available_cpu": 2.0,
+                 "boot_seconds": 40, "cost_per_node": 12.0},
+            ],
+            budget=15.0,
+            deadline_seconds=100,
+        ),
+    )
+    data = resp.json()
+    assert data["feasible"] is True
+    assert [a["pool"] for a in data["scale_actions"]] == ["pool-fast"]
+    assert data["estimated_all_bound_at_seconds"] == 40
+    assert data["total_cost"] == 12.0
+
+
+def test_multi_zone_plan_replaces_bad_greedy_choice():
+    """多区 + skew：贪心先开快小池后预算被锁死（误报无解），改选大池的组合在同预算时限内可行。
+
+    三区、各初始 0 副本、4 个待绑，maxSkew=1 要求分布 (2,1,1)。
+    旧引擎逐台贪心先开 20s 的 pool-a-small，第 4 个副本回到 zone-a 时
+    只剩 3 元预算、开不起第二台小机，误报预算不足；
+    新引擎枚举整组方案，选 pool-a-big（2 CPU）+ b/c 各一台小机，共 17 元、60s 绑齐。
+    """
+    resp = client.post(
+        "/simulate",
+        json=base_payload(
+            pending_replicas=4,
+            max_skew=1,
+            zones=[
+                {"name": "zone-a", "bound_replicas": 0},
+                {"name": "zone-b", "bound_replicas": 0},
+                {"name": "zone-c", "bound_replicas": 0},
+            ],
+            nodes=[],
+            node_pools=[
+                {"name": "pool-a-small", "zone": "zone-a", "node_available_cpu": 1.0,
+                 "boot_seconds": 20, "cost_per_node": 7.0},
+                {"name": "pool-a-big", "zone": "zone-a", "node_available_cpu": 2.0,
+                 "boot_seconds": 60, "cost_per_node": 9.0},
+                {"name": "pool-b-small", "zone": "zone-b", "node_available_cpu": 1.0,
+                 "boot_seconds": 60, "cost_per_node": 4.0},
+                {"name": "pool-c-small", "zone": "zone-c", "node_available_cpu": 1.0,
+                 "boot_seconds": 60, "cost_per_node": 4.0},
+            ],
+            budget=17.0,
+            deadline_seconds=300,
+        ),
+    )
+    data = resp.json()
+    assert data["feasible"] is True
+    assert data["new_nodes_per_zone"] == {"zone-a": 1, "zone-b": 1, "zone-c": 1}
+    assert [a["pool"] for a in data["scale_actions"]] == [
+        "pool-a-big",
+        "pool-b-small",
+        "pool-c-small",
+    ]
+    assert data["total_cost"] == 17.0
+    assert data["estimated_all_bound_at_seconds"] == 60
+    timeline = " ".join(e["message"] for e in data["events"])
+    assert "pool-a-small" not in timeline
+
+
+def test_chosen_plan_timeline_only_and_binding_invariants():
+    """所选方案的时间线自洽：绑定只发生在 Ready 之后、CPU 足够的节点，且逐条满足 skew。"""
+    resp = client.post(
+        "/simulate",
+        json=base_payload(
+            pending_replicas=3,
+            max_skew=1,
+            zones=[
+                {"name": "zone-a", "bound_replicas": 1},
+                {"name": "zone-b", "bound_replicas": 0},
+            ],
+            nodes=[{"name": "a1", "zone": "zone-a", "available_cpu": 1.0}],
+            node_pools=[
+                {"name": "pool-b", "zone": "zone-b", "node_available_cpu": 2.0,
+                 "boot_seconds": 50, "cost_per_node": 7.0},
+            ],
+            budget=20.0,
+            deadline_seconds=200,
+        ),
+    )
+    data = resp.json()
+    assert data["feasible"] is True
+    ready_at = {a["node"]: a["ready_at_seconds"] for a in data["scale_actions"]}
+    ready_at["a1"] = 0
+    counts = {"zone-a": 1, "zone-b": 0}
+    for b in data["bindings"]:
+        # 只绑 Ready 节点
+        assert b["bound_at_seconds"] >= ready_at[b["node"]]
+        # 逐条绑定后 skew 仍 <= maxSkew
+        counts[b["zone"]] += 1
+        assert max(counts.values()) - min(counts.values()) <= 1
+    assert counts == {"zone-a": 2, "zone-b": 2}
+    # 事件只描述最终选中的方案
+    assert all("pool-b" in e["message"] or "pool-" not in e["message"]
+               for e in data["events"])
+
+
+def test_infeasible_when_every_plan_over_budget():
+    """所有可行组合都超预算：无解、阻碍说明预算、扩容计划留空。"""
+    resp = client.post(
+        "/simulate",
+        json=base_payload(
+            pending_replicas=2,
+            zones=[{"name": "zone-a", "bound_replicas": 0}],
+            node_pools=[
+                {"name": "pool-a", "zone": "zone-a", "node_available_cpu": 2.0,
+                 "boot_seconds": 10, "cost_per_node": 10.0},
+            ],
+            budget=9.0,
+            deadline_seconds=1000,
+        ),
+    )
+    data = resp.json()
+    assert data["feasible"] is False
+    assert data["scale_actions"] == []
+    assert data["total_cost"] == 0
+    assert any("预算" in b for b in data["blockers"])
+
+
+def test_infeasible_when_every_plan_misses_deadline():
+    """所有可行组合都超时：无解、阻碍说明时限、扩容计划留空。"""
+    resp = client.post(
+        "/simulate",
+        json=base_payload(
+            pending_replicas=1,
+            zones=[{"name": "zone-a", "bound_replicas": 0}],
+            node_pools=[
+                {"name": "pool-a", "zone": "zone-a", "node_available_cpu": 1.0,
+                 "boot_seconds": 100, "cost_per_node": 1.0},
+            ],
+            budget=100.0,
+            deadline_seconds=50,
+        ),
+    )
+    data = resp.json()
+    assert data["feasible"] is False
+    assert data["scale_actions"] == []
+    assert any("时限" in b for b in data["blockers"])
+
+
+def test_recheck_waits_for_booting_nodes_without_extra_boots():
+    """复查：在开机大节点足以覆盖缺口时只等待，方案里不会为同一缺口多开机。"""
+    resp = client.post(
+        "/simulate",
+        json=base_payload(
+            pending_replicas=3,
+            zones=[{"name": "zone-a", "bound_replicas": 0}],
+            node_pools=[
+                {"name": "pool-a", "zone": "zone-a", "node_available_cpu": 3.0,
+                 "boot_seconds": 90, "cost_per_node": 10.0},
+            ],
+            budget=30.0,
+        ),
+    )
+    data = resp.json()
+    assert data["feasible"] is True
+    assert data["new_nodes_per_zone"] == {"zone-a": 1}
+    assert data["total_cost"] == 10.0
+    assert data["estimated_all_bound_at_seconds"] == 90
+    assert any("复查" in e["message"] for e in data["events"])
+
+
+def test_equal_stat_pools_are_not_pruned():
+    """同区两个统计量完全相同、仅名字不同的池互不支配，不能被剪枝误判为无解。"""
+    resp = client.post(
+        "/simulate",
+        json=base_payload(
+            pending_replicas=1,
+            zones=[{"name": "zone-a", "bound_replicas": 0}],
+            node_pools=[
+                {"name": "p-one", "zone": "zone-a", "node_available_cpu": 1.0,
+                 "boot_seconds": 10, "cost_per_node": 5.0},
+                {"name": "p-two", "zone": "zone-a", "node_available_cpu": 1.0,
+                 "boot_seconds": 10, "cost_per_node": 5.0},
+            ],
+        ),
+    )
+    data = resp.json()
+    assert data["feasible"] is True
+    assert len(data["scale_actions"]) == 1
+    assert data["scale_actions"][0]["pool"] in ("p-one", "p-two")
+
+
 def test_validation_limits():
     """最多 3 个可用区、6 个待绑副本。"""
     resp = client.post(
